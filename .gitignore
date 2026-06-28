@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+
+# uv
+.python-version
+
+# Entorno
+.env
+
+# Data
+data/*.csv
+data/*.json
+data/*.parquet
+
+# Quarto outputs
+notebook/_freeze/
+notebook/.quarto/
+/_site/
+
+# Docker
+*.log
+
+# VSCode
+.vscode/

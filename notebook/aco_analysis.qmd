@@ -1,0 +1,530 @@
+---
+title: "ACO Route Optimizer — Análisis Exploratorio"
+subtitle: "Ant Colony Optimization aplicado a última milla urbana en CDMX"
+author: "Gustavo Maldonado"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-tools: true
+    theme: darkly
+    fig-width: 10
+    fig-height: 6
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## 1. Introducción
+
+Este notebook documenta el análisis exploratorio del proyecto `aco-route-optimizer`,
+un optimizador de rutas de última milla basado en **Ant Colony Optimization (ACO)**.
+
+El problema que resolvemos es un **Vehicle Routing Problem (VRP)**: dado un conjunto
+de puntos de entrega con restricciones de peso, tiempo y zona, ¿cuál es la ruta
+más eficiente para un repartidor?
+
+Trabajamos con dos datasets:
+
+- **Benchmark A-n32-k5** — instancia clásica de Augerat (1995), estándar académico
+- **Dataset sintético CDMX** — 50 entregas generadas con coordenadas reales de
+  colonias de Magdalena Contreras, Álvaro Obregón y zonas aledañas
+
+---
+
+## 2. Librerías y configuración
+
+```{python}
+import json
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.cm as cm
+import seaborn as sns
+import vrplib
+from pathlib import Path
+
+# Estilo consistente en todas las gráficas
+sns.set_theme(style="darkgrid", palette="muted")
+plt.rcParams["figure.dpi"] = 120
+
+DATA_DIR = Path("../data")
+print("✓ Librerías cargadas")
+```
+
+---
+
+## 3. Dataset 1 — Benchmark CVRP A-n32-k5
+
+### 3.1 Carga del benchmark
+
+```{python}
+instance = vrplib.read_instance(str(DATA_DIR / "A-n32-k5.vrp"))
+
+coords = np.array(instance["node_coord"])
+demands = np.array(instance["demand"])
+capacity = instance["capacity"]
+depot = instance["depot"]
+
+print(f"Nodos totales:     {len(coords)}")
+print(f"Depósito (hub):    nodo {depot}")
+print(f"Capacidad máxima:  {capacity} unidades por vehículo")
+print(f"Demanda total:     {demands.sum()} unidades")
+print(f"Demanda promedio:  {demands[1:].mean():.1f} unidades por parada")
+```
+
+### 3.2 Distribución geográfica de paradas
+
+```{python}
+fig, ax = plt.subplots(figsize=(8, 6))
+
+# Paradas de entrega
+ax.scatter(
+    coords[1:, 0], coords[1:, 1],
+    c=demands[1:], cmap="YlOrRd", s=80,
+    edgecolors="white", linewidths=0.5,
+    label="Paradas de entrega", zorder=3
+)
+
+# Hub/depósito
+ax.scatter(
+    coords[depot, 0], coords[depot, 1],
+    marker="*", s=300, c="royalblue",
+    label="Hub (depósito)", zorder=4
+)
+
+plt.colorbar(
+    cm.ScalarMappable(cmap="YlOrRd"),
+    ax=ax, label="Demanda relativa"
+)
+
+ax.set_title("Distribución geográfica — Benchmark A-n32-k5", fontsize=13)
+ax.set_xlabel("Coordenada X")
+ax.set_ylabel("Coordenada Y")
+ax.legend()
+plt.tight_layout()
+plt.show()
+```
+
+### 3.3 Distribución de demanda por parada
+
+```{python}
+fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+
+# Histograma
+axes[0].hist(demands[1:], bins=10, color="steelblue", edgecolor="white")
+axes[0].set_title("Distribución de demanda por parada")
+axes[0].set_xlabel("Demanda (unidades)")
+axes[0].set_ylabel("Frecuencia")
+
+# Boxplot
+axes[1].boxplot(demands[1:], vert=True, patch_artist=True,
+                boxprops=dict(facecolor="steelblue", alpha=0.7))
+axes[1].set_title("Dispersión de demanda")
+axes[1].set_ylabel("Demanda (unidades)")
+
+plt.tight_layout()
+plt.show()
+
+print(f"Demanda mínima:  {demands[1:].min()}")
+print(f"Demanda máxima:  {demands[1:].max()}")
+print(f"Desv. estándar:  {demands[1:].std():.2f}")
+```
+
+---
+
+## 4. Dataset 2 — Entregas sintéticas CDMX
+
+### 4.1 Carga del dataset
+
+```{python}
+with open(DATA_DIR / "cdmx_deliveries.json", encoding="utf-8") as f:
+    cdmx_data = json.load(f)
+
+df = pd.DataFrame(cdmx_data["deliveries"])
+hub = cdmx_data["hub"]
+
+print(f"Total entregas:  {len(df)}")
+print(f"Hub principal:   {hub['name']} ({hub['lat']}, {hub['lon']})")
+print(f"\nColumnas disponibles:")
+print(df.dtypes)
+```
+
+### 4.2 Distribución geográfica CDMX
+
+```{python}
+fig, ax = plt.subplots(figsize=(9, 7))
+
+carrier_colors = {"amazon": "#FF9900", "mercadolibre": "#FFE600", "walmart": "#0071CE"}
+
+for carrier, group in df.groupby("carrier"):
+    ax.scatter(
+        group["lon"], group["lat"],
+        c=carrier_colors[carrier], label=carrier.capitalize(),
+        s=70, edgecolors="white", linewidths=0.5, alpha=0.85, zorder=3
+    )
+
+# Hub
+ax.scatter(
+    hub["lon"], hub["lat"],
+    marker="*", s=400, c="red",
+    label=f"Hub ({hub['name']})", zorder=5
+)
+
+ax.set_title("Distribución de entregas por carrier — CDMX", fontsize=13)
+ax.set_xlabel("Longitud")
+ax.set_ylabel("Latitud")
+ax.legend()
+plt.tight_layout()
+plt.show()
+```
+
+### 4.3 Análisis por carrier
+
+```{python}
+fig, axes = plt.subplots(1, 3, figsize=(14, 4))
+
+# Entregas por carrier
+carrier_counts = df["carrier"].value_counts()
+axes[0].bar(carrier_counts.index, carrier_counts.values,
+            color=["#FF9900", "#FFE600", "#0071CE"], edgecolor="white")
+axes[0].set_title("Entregas por carrier")
+axes[0].set_ylabel("Cantidad")
+
+# Distribución de peso por carrier
+df.boxplot(column="weight_kg", by="carrier", ax=axes[1],
+           patch_artist=True)
+axes[1].set_title("Peso por carrier (kg)")
+axes[1].set_xlabel("")
+plt.sca(axes[1])
+plt.xticks(rotation=15)
+
+# Prioridad
+priority_counts = df["priority"].value_counts()
+axes[2].pie(priority_counts.values, labels=priority_counts.index,
+            autopct="%1.1f%%", colors=["steelblue", "tomato"],
+            startangle=90)
+axes[2].set_title("Distribución por prioridad")
+
+plt.suptitle("")
+plt.tight_layout()
+plt.show()
+```
+
+### 4.4 Análisis de reintentos y ventanas de tiempo
+
+```{python}
+fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+
+# Intentos de entrega
+attempt_counts = df["attempt_number"].value_counts().sort_index()
+axes[0].bar(attempt_counts.index, attempt_counts.values,
+            color=["steelblue", "orange", "tomato"], edgecolor="white")
+axes[0].set_title("Distribución de intentos de entrega")
+axes[0].set_xlabel("Número de intento")
+axes[0].set_ylabel("Cantidad de paquetes")
+axes[0].set_xticks([1, 2, 3])
+axes[0].set_xticklabels(["1er intento", "2do intento", "3er intento"])
+
+# Ventanas de tiempo
+time_counts = df["time_window"].value_counts()
+axes[1].bar(time_counts.index, time_counts.values,
+            color=["gold", "cornflowerblue", "mediumseagreen"], edgecolor="white")
+axes[1].set_title("Ventanas de tiempo preferidas")
+axes[1].set_xlabel("Ventana")
+axes[1].set_ylabel("Cantidad")
+
+plt.tight_layout()
+plt.show()
+
+print(f"Paquetes en primer intento: {(df['attempt_number']==1).sum()} "
+      f"({(df['attempt_number']==1).mean()*100:.1f}%)")
+print(f"Reintentos:                 {(df['attempt_number']>1).sum()} "
+      f"({(df['attempt_number']>1).mean()*100:.1f}%)")
+```
+
+---
+
+## 5. Conclusiones del EDA
+
+- El benchmark A-n32-k5 tiene demanda heterogénea entre paradas — el ACO
+  debe manejar restricciones de capacidad reales
+- El dataset CDMX muestra concentración geográfica por zonas, lo que favorece
+  al ACO para encontrar rutas densas eficientes
+- El **80% de entregas son primer intento** — el sistema de reintento desde hub
+  local impacta directamente en el 20% restante
+- Amazon y Mercado Libre dominan el volumen — validando el modelo multimarca
+
+---
+
+
+## 6. Ejecución del ACO — Benchmark A-n32-k5
+
+### 6.1 Corriendo el optimizador
+
+```{python}
+import sys
+sys.path.append("..")
+from src.aco.solver import solve_benchmark, solve_cdmx
+
+print("Ejecutando ACO sobre benchmark A-n32-k5...")
+bench = solve_benchmark(n_ants=20, n_iterations=100)
+print(f"✓ Completado en {bench['aco']['duration_seconds']} segundos")
+print(f"  Paradas:          {bench['n_stops']}")
+print(f"  Distancia naive:  {bench['naive']['distance_km']:.2f} km")
+print(f"  Distancia ACO:    {bench['aco']['distance_km']:.2f} km")
+print(f"  Mejora:           {bench['improvement_pct']}%")
+```
+
+### 6.2 Convergencia del algoritmo
+
+```{python}
+fig, ax = plt.subplots(figsize=(10, 4))
+
+ax.plot(bench['aco']['convergence'], color="steelblue", linewidth=1.5)
+ax.fill_between(
+    range(len(bench['aco']['convergence'])),
+    bench['aco']['convergence'],
+    alpha=0.15, color="steelblue"
+)
+ax.axhline(
+    bench['naive']['distance_km'],
+    color="tomato", linestyle="--", linewidth=1.5,
+    label=f"Ruta naive: {bench['naive']['distance_km']:.1f} km"
+)
+ax.axhline(
+    bench['aco']['distance_km'],
+    color="green", linestyle="--", linewidth=1.5,
+    label=f"Mejor ACO: {bench['aco']['distance_km']:.1f} km"
+)
+
+ax.set_title("Convergencia del ACO — Benchmark A-n32-k5", fontsize=13)
+ax.set_xlabel("Iteración")
+ax.set_ylabel("Distancia total (km)")
+ax.legend()
+plt.tight_layout()
+plt.show()
+```
+
+### 6.3 Comparativa de rutas — visualización
+
+```{python}
+coords_bench = np.array(
+    vrplib.read_instance("../data/A-n32-k5.vrp")["node_coord"],
+    dtype=float
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+
+for ax, route, title, color in zip(
+    axes,
+    [bench['naive']['route'], bench['aco']['route']],
+    ["Ruta Naive (vecino más cercano)", "Ruta ACO (optimizada)"],
+    ["tomato", "steelblue"]
+):
+    # Dibujar aristas de la ruta
+    for i in range(len(route) - 1):
+        a, b = route[i], route[i + 1]
+        ax.plot(
+            [coords_bench[a][0], coords_bench[b][0]],
+            [coords_bench[a][1], coords_bench[b][1]],
+            color=color, alpha=0.5, linewidth=1
+        )
+    # Cerrar ruta
+    ax.plot(
+        [coords_bench[route[-1]][0], coords_bench[route[0]][0]],
+        [coords_bench[route[-1]][1], coords_bench[route[0]][1]],
+        color=color, alpha=0.5, linewidth=1
+    )
+    # Nodos
+    ax.scatter(coords_bench[1:, 0], coords_bench[1:, 1],
+               s=50, color=color, edgecolors="white", linewidths=0.5, zorder=3)
+    # Hub
+    ax.scatter(coords_bench[0][0], coords_bench[0][1],
+               s=200, marker="*", color="gold", zorder=5, label="Hub")
+    ax.set_title(title, fontsize=11)
+    ax.legend()
+
+plt.suptitle("Comparativa visual de rutas — Benchmark A-n32-k5", fontsize=13)
+plt.tight_layout()
+plt.show()
+```
+
+---
+
+## 7. Ejecución del ACO — Dataset CDMX
+
+### 7.1 Corriendo el optimizador
+
+```{python}
+print("Ejecutando ACO sobre dataset sintético CDMX...")
+cdmx = solve_cdmx(n_ants=20, n_iterations=100)
+print(f"✓ Completado en {cdmx['aco']['duration_seconds']} segundos")
+print(f"  Paradas:          {cdmx['n_stops']}")
+print(f"  Distancia naive:  {cdmx['naive']['distance_km']:.2f} km")
+print(f"  Distancia ACO:    {cdmx['aco']['distance_km']:.2f} km")
+print(f"  Mejora:           {cdmx['improvement_pct']}%")
+```
+
+### 7.2 Convergencia CDMX
+
+```{python}
+fig, ax = plt.subplots(figsize=(10, 4))
+
+ax.plot(cdmx['aco']['convergence'], color="mediumseagreen", linewidth=1.5)
+ax.fill_between(
+    range(len(cdmx['aco']['convergence'])),
+    cdmx['aco']['convergence'],
+    alpha=0.15, color="mediumseagreen"
+)
+ax.axhline(
+    cdmx['naive']['distance_km'],
+    color="tomato", linestyle="--", linewidth=1.5,
+    label=f"Ruta naive: {cdmx['naive']['distance_km']:.1f} km"
+)
+ax.axhline(
+    cdmx['aco']['distance_km'],
+    color="green", linestyle="--", linewidth=1.5,
+    label=f"Mejor ACO: {cdmx['aco']['distance_km']:.1f} km"
+)
+
+ax.set_title("Convergencia del ACO — Dataset CDMX", fontsize=13)
+ax.set_xlabel("Iteración")
+ax.set_ylabel("Distancia total (km)")
+ax.legend()
+plt.tight_layout()
+plt.show()
+```
+
+### 7.3 Comparativa de costos operativos — CDMX
+
+```{python}
+categorias = ["Combustible\n(MXN)", "Pago repartidor\n(MXN)", "Costo total\n(MXN)"]
+naive_vals = [
+    cdmx['naive']['costs']['fuel_cost_mxn'],
+    cdmx['naive']['costs']['rider_cost_mxn'],
+    cdmx['naive']['costs']['total_cost_mxn'],
+]
+aco_vals = [
+    cdmx['aco']['costs']['fuel_cost_mxn'],
+    cdmx['aco']['costs']['rider_cost_mxn'],
+    cdmx['aco']['costs']['total_cost_mxn'],
+]
+
+x = np.arange(len(categorias))
+width = 0.35
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+# Costos
+bars1 = axes[0].bar(x - width/2, naive_vals, width,
+                     label="Ruta Naive", color="tomato", alpha=0.85)
+bars2 = axes[0].bar(x + width/2, aco_vals, width,
+                     label="Ruta ACO", color="steelblue", alpha=0.85)
+
+axes[0].set_title("Comparativa de costos operativos", fontsize=12)
+axes[0].set_ylabel("Pesos MXN")
+axes[0].set_xticks(x)
+axes[0].set_xticklabels(categorias)
+axes[0].legend()
+
+for bar in bars1:
+    axes[0].text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.5,
+                 f"${bar.get_height():.0f}", ha="center", va="bottom", fontsize=9)
+for bar in bars2:
+    axes[0].text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.5,
+                 f"${bar.get_height():.0f}", ha="center", va="bottom", fontsize=9)
+
+# Tiempos
+tiempo_cats = ["Tiempo viaje\n(min)", "Tiempo servicio\n(min)", "Tiempo total\n(min)"]
+naive_times = [
+    cdmx['naive']['costs']['travel_time_min'],
+    cdmx['naive']['costs']['service_time_min'],
+    cdmx['naive']['costs']['total_time_min'],
+]
+aco_times = [
+    cdmx['aco']['costs']['travel_time_min'],
+    cdmx['aco']['costs']['service_time_min'],
+    cdmx['aco']['costs']['total_time_min'],
+]
+
+x2 = np.arange(len(tiempo_cats))
+bars3 = axes[1].bar(x2 - width/2, naive_times, width,
+                     label="Ruta Naive", color="tomato", alpha=0.85)
+bars4 = axes[1].bar(x2 + width/2, aco_times, width,
+                     label="Ruta ACO", color="steelblue", alpha=0.85)
+
+axes[1].set_title("Comparativa de tiempos estimados", fontsize=12)
+axes[1].set_ylabel("Minutos")
+axes[1].set_xticks(x2)
+axes[1].set_xticklabels(tiempo_cats)
+axes[1].legend()
+
+for bar in bars3:
+    axes[1].text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.5,
+                 f"{bar.get_height():.0f}min", ha="center", va="bottom", fontsize=9)
+for bar in bars4:
+    axes[1].text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.5,
+                 f"{bar.get_height():.0f}min", ha="center", va="bottom", fontsize=9)
+
+plt.suptitle("Impacto operativo del ACO vs ruta naive — CDMX", fontsize=13)
+plt.tight_layout()
+plt.show()
+```
+
+### 7.4 Resumen ejecutivo
+
+```{python}
+print("=" * 50)
+print("RESUMEN EJECUTIVO — CDMX")
+print("=" * 50)
+print(f"Paradas totales:       {cdmx['n_stops']}")
+print()
+print(f"{'Métrica':<30} {'Naive':>12} {'ACO':>12} {'Ahorro':>10}")
+print("-" * 65)
+print(f"{'Distancia (km)':<30} "
+      f"{cdmx['naive']['distance_km']:>12.2f} "
+      f"{cdmx['aco']['distance_km']:>12.2f} "
+      f"{cdmx['improvement_pct']:>9.1f}%")
+print(f"{'Costo total (MXN)':<30} "
+      f"${cdmx['naive']['costs']['total_cost_mxn']:>11.2f} "
+      f"${cdmx['aco']['costs']['total_cost_mxn']:>11.2f} "
+      f"{((1 - cdmx['aco']['costs']['total_cost_mxn']/cdmx['naive']['costs']['total_cost_mxn'])*100):>9.1f}%")
+print(f"{'Tiempo total (min)':<30} "
+      f"{cdmx['naive']['costs']['total_time_min']:>12.1f} "
+      f"{cdmx['aco']['costs']['total_time_min']:>12.1f} "
+      f"{((1 - cdmx['aco']['costs']['total_time_min']/cdmx['naive']['costs']['total_time_min'])*100):>9.1f}%")
+print("=" * 50)
+```
+
+---
+
+## 8. Conclusiones finales
+
+```{python}
+print(f"""
+Benchmark A-n32-k5:
+  Mejora en distancia: {bench['improvement_pct']}%
+
+Dataset CDMX (50 entregas):
+  Mejora en distancia: {cdmx['improvement_pct']}%
+  Ahorro en costos:    ${cdmx['naive']['costs']['total_cost_mxn'] - cdmx['aco']['costs']['total_cost_mxn']:.2f} MXN por jornada
+  Tiempo ahorrado:     {cdmx['naive']['costs']['total_time_min'] - cdmx['aco']['costs']['total_time_min']:.1f} minutos por jornada
+
+Extrapolando a escala real (100 repartidores/día):
+  Ahorro estimado:     ${(cdmx['naive']['costs']['total_cost_mxn'] - cdmx['aco']['costs']['total_cost_mxn']) * 100:,.2f} MXN/día
+""")
+```
+
+> El ACO demuestra mejoras consistentes sobre la ruta naive en ambos datasets.
+> En el contexto de última milla urbana en CDMX, donde la densidad de paradas
+> es alta y las rutas no son lineales, la optimización de distancia se traduce
+> directamente en ahorro de combustible, tiempo y costo operativo por jornada.
+
+---
+
+*Siguiente paso: Deep ACO — posible extensión con redes neuronales para guiar
+la exploración de feromonas. Ver HALLAZGOS.md para detalles.*
